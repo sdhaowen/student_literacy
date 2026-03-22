@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>学生素养长期增值性评价可视化仪表盘</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  </head>
+  <body class="bg-slate-100 text-slate-900">
+    <div class="min-h-screen">
+      <header class="border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
+        <div class="mx-auto flex max-w-[1600px] flex-wrap items-center gap-3">
+          <div>
+            <h1 class="text-lg font-bold md:text-xl">学生素养长期增值性评价可视化分析仪表盘</h1>
+            <p class="text-xs text-slate-500 md:text-sm">
+              基于《义务教育科学课程标准（2022年版）》的 8 维素养增值评价
+            </p>
+          </div>
+          <div class="ml-auto flex flex-wrap items-center gap-2">
+            <label class="text-sm text-slate-600" for="periodSelect">观察周期</label>
+            <select
+              id="periodSelect"
+              class="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm outline-none ring-indigo-200 focus:ring-2"
+            ></select>
+            <label class="text-sm text-slate-600" for="viewModeSelect">视图模式</label>
+            <select
+              id="viewModeSelect"
+              class="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm outline-none ring-indigo-200 focus:ring-2"
+            >
+              <option value="personal">个人视图</option>
+              <option value="class">班级视图（N=46）</option>
+              <option value="classCompare">班级对比（2-5个）</option>
+              <option value="schoolCompare">学校对比</option>
+            </select>
+            <button
+              id="exportImageBtn"
+              class="rounded-md bg-indigo-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-700"
+            >
+              导出图表图片
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 p-4 xl:grid-cols-12">
+        <aside class="space-y-4 xl:col-span-4 2xl:col-span-3">
+          <section class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="mb-3 text-base font-semibold">数据范围选择</h2>
+            <div class="space-y-3">
+              <div>
+                <label class="mb-1 block text-sm text-slate-600" for="schoolSelect">学校</label>
+                <select
+                  id="schoolSelect"
+                  class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm outline-none ring-indigo-200 focus:ring-2"
+                ></select>
+              </div>
+              <div>
+                <label class="mb-1 block text-sm text-slate-600" for="classSelect">班级</label>
+                <select
+                  id="classSelect"
+                  class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm outline-none ring-indigo-200 focus:ring-2"
+                ></select>
+              </div>
+              <div id="studentSelectWrap">
+                <label class="mb-1 block text-sm text-slate-600" for="studentSelect">学生</label>
+                <select
+                  id="studentSelect"
+                  class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm outline-none ring-indigo-200 focus:ring-2"
+                ></select>
+              </div>
+            </div>
+          </section>
+
+          <section id="classComparePanel" class="hidden rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="mb-2 text-base font-semibold">班级横向对比</h2>
+            <p class="mb-2 text-xs text-slate-500">请勾选 2-5 个班级进行同图对比。</p>
+            <div id="classCompareList" class="max-h-44 space-y-2 overflow-y-auto pr-1 text-sm"></div>
+          </section>
+
+          <section id="schoolComparePanel" class="hidden rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="mb-2 text-base font-semibold">学校横向对比</h2>
+            <p class="mb-2 text-xs text-slate-500">勾选学校后自动展示均值差异。</p>
+            <div id="schoolCompareList" class="max-h-44 space-y-2 overflow-y-auto pr-1 text-sm"></div>
+          </section>
+
+          <section class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div class="mb-3 flex items-center justify-between">
+              <h2 class="text-base font-semibold">数据录入（响应式表格）</h2>
+              <button
+                id="saveTableBtn"
+                class="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-700"
+              >
+                保存当前班级录入
+              </button>
+            </div>
+            <p class="mb-3 text-xs text-slate-500">
+              录入当前观察周期的“当前得分”，系统自动按历史数据对齐基准并计算增值成长度。
+            </p>
+            <div id="entryTableWrap" class="overflow-x-auto rounded-lg border border-slate-200"></div>
+          </section>
+
+          <section class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="mb-3 text-base font-semibold">Excel 导入 / 模板</h2>
+            <div class="space-y-2">
+              <input
+                id="excelInput"
+                type="file"
+                accept=".xlsx,.xls"
+                class="block w-full rounded-md border border-slate-300 px-3 py-2 text-sm file:mr-3 file:rounded file:border-0 file:bg-indigo-50 file:px-2 file:py-1 file:text-indigo-700 hover:file:bg-indigo-100"
+              />
+              <div class="flex flex-wrap gap-2">
+                <button
+                  id="importExcelBtn"
+                  class="rounded-md bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-indigo-700"
+                >
+                  一键导入 Excel
+                </button>
+                <button
+                  id="downloadTemplateBtn"
+                  class="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
+                >
+                  下载模板
+                </button>
+              </div>
+            </div>
+          </section>
+        </aside>
+
+        <section class="space-y-4 xl:col-span-8 2xl:col-span-9">
+          <div id="metricsCards" class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"></div>
+          <section class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div id="radarChart" class="h-[540px] w-full"></div>
+          </section>
+          <section class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="mb-2 text-base font-semibold">AI 评价建议</h2>
+            <textarea
+              id="aiSuggestion"
+              class="h-28 w-full resize-y rounded-md border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700 outline-none ring-indigo-200 focus:ring-2"
+              readonly
+            ></textarea>
+          </section>
+          <p id="statusText" class="text-sm text-slate-500"></p>
+        </section>
+      </main>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
