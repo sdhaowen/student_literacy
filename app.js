@@ -59,6 +59,8 @@ const DIMENSIONS = [
 const VALUE_ADDED_KEY = "valueAddedGrowth";
 const EDITABLE_DIMENSIONS = DIMENSIONS.filter((item) => item.key !== VALUE_ADDED_KEY);
 const COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#14b8a6", "#8b5cf6"];
+const IMPORT_BATCH_SIZE = 500;
+const ENTRY_PAGE_SIZE = 200;
 
 const state = {
   data: null,
@@ -69,6 +71,7 @@ const state = {
   selectedStudentId: "",
   classCompareIds: [],
   schoolCompareIds: [],
+  entryPage: 1,
 };
 
 let chartInstance;
@@ -87,7 +90,7 @@ function init() {
 function bindStaticControls() {
   document.getElementById("periodSelect").addEventListener("change", (event) => {
     state.selectedPeriod = event.target.value;
-    alignAllBaselines();
+    state.entryPage = 1;
     saveData();
     renderAll();
   });
@@ -99,12 +102,14 @@ function bindStaticControls() {
 
   document.getElementById("schoolSelect").addEventListener("change", (event) => {
     state.selectedSchoolId = event.target.value;
+    state.entryPage = 1;
     ensureSelectedClassAndStudent();
     renderAll();
   });
 
   document.getElementById("classSelect").addEventListener("change", (event) => {
     state.selectedClassId = event.target.value;
+    state.entryPage = 1;
     ensureSelectedStudent();
     renderAll();
   });
@@ -177,9 +182,23 @@ function normalizeData(data) {
   data.schools.forEach((school) => {
     school.classes.forEach((klass) => {
       klass.students.forEach((student) => {
-        ensureAllPeriods(student);
+        normalizeStudentData(student);
       });
     });
+  });
+}
+
+function normalizeStudentData(student) {
+  if (!student.periodData || typeof student.periodData !== "object") {
+    student.periodData = {};
+  }
+  const knownPeriods = Object.keys(student.periodData).filter((key) => PERIOD_ALIAS[key]);
+  if (!knownPeriods.length) {
+    ensurePeriodData(student, "halfYear");
+    return;
+  }
+  knownPeriods.forEach((periodKey) => {
+    ensurePeriodData(student, periodKey);
   });
 }
 
@@ -276,9 +295,13 @@ function ensurePeriodData(student, periodKey) {
     const prevValue = previousPeriod
       ? Number(student.periodData[previousPeriod]?.current?.[dimension.key])
       : undefined;
+    const hasPreviousValue = Number.isFinite(prevValue);
+    const shouldSyncBaseline = previousPeriod && !record.lockBaseline && hasPreviousValue;
 
-    if (!Number.isFinite(Number(record.baseline[dimension.key]))) {
-      record.baseline[dimension.key] = Number.isFinite(prevValue) ? clamp(prevValue, 0, 100) : 60;
+    if (shouldSyncBaseline) {
+      record.baseline[dimension.key] = clamp(prevValue, 0, 100);
+    } else if (!Number.isFinite(Number(record.baseline[dimension.key]))) {
+      record.baseline[dimension.key] = hasPreviousValue ? clamp(prevValue, 0, 100) : 60;
     } else {
       record.baseline[dimension.key] = clamp(Number(record.baseline[dimension.key]), 0, 100);
     }
@@ -304,20 +327,11 @@ function alignAllBaselines() {
 }
 
 function alignStudentBaselines(student) {
-  ensurePeriodData(student, "halfYear");
-  ensurePeriodData(student, "oneYear");
-  ensurePeriodData(student, "fiveYear");
-
-  ["oneYear", "fiveYear"].forEach((periodKey) => {
-    const previousPeriod = getPreviousPeriod(periodKey);
-    const record = student.periodData[periodKey];
-    const previous = student.periodData[previousPeriod];
-    EDITABLE_DIMENSIONS.forEach((dimension) => {
-      if (!record.lockBaseline || !Number.isFinite(Number(record.baseline[dimension.key]))) {
-        record.baseline[dimension.key] = clamp(Number(previous.current[dimension.key]) || 60, 0, 100);
-      }
-    });
-    recalcValueAdded(record);
+  PERIODS.forEach((period) => {
+    const hasExistingData = Boolean(student.periodData?.[period.key]);
+    if (hasExistingData || period.key === state.selectedPeriod) {
+      ensurePeriodData(student, period.key);
+    }
   });
 }
 
@@ -342,12 +356,43 @@ function recalcValueAdded(record) {
 }
 
 function renderAll() {
-  alignAllBaselines();
+  alignBaselinesForCurrentView();
   populateSelectors();
   renderCompareSelectors();
   togglePanelsByMode();
   renderEntryTable();
   renderChartAndMetrics();
+}
+
+function alignBaselinesForCurrentView() {
+  if (state.viewMode === "personal") {
+    const student = getStudentById(state.selectedStudentId);
+    if (student) {
+      alignStudentBaselines(student);
+    }
+    return;
+  }
+
+  if (state.viewMode === "class") {
+    const klass = getClassById(state.selectedClassId);
+    klass?.students?.forEach((student) => alignStudentBaselines(student));
+    return;
+  }
+
+  if (state.viewMode === "classCompare") {
+    state.classCompareIds.slice(0, 5).forEach((classId) => {
+      const klass = getClassById(classId);
+      klass?.students?.forEach((student) => alignStudentBaselines(student));
+    });
+    return;
+  }
+
+  state.schoolCompareIds.forEach((schoolId) => {
+    const school = getSchoolById(schoolId);
+    school?.classes?.forEach((klass) => {
+      klass.students.forEach((student) => alignStudentBaselines(student));
+    });
+  });
 }
 
 function populateSelectors() {
@@ -469,6 +514,12 @@ function renderEntryTable() {
     return;
   }
 
+  const totalStudents = selectedClass.students.length;
+  const totalPages = Math.max(1, Math.ceil(totalStudents / ENTRY_PAGE_SIZE));
+  state.entryPage = Math.min(Math.max(state.entryPage, 1), totalPages);
+  const pageStart = (state.entryPage - 1) * ENTRY_PAGE_SIZE;
+  const pageStudents = selectedClass.students.slice(pageStart, pageStart + ENTRY_PAGE_SIZE);
+
   const headers = [
     "学号",
     "姓名",
@@ -478,7 +529,7 @@ function renderEntryTable() {
     "基准均值",
   ];
 
-  const rows = selectedClass.students
+  const rows = pageStudents
     .map((student) => {
       ensurePeriodData(student, state.selectedPeriod);
       const record = student.periodData[state.selectedPeriod];
@@ -521,6 +572,9 @@ function renderEntryTable() {
     .join("");
 
   wrap.innerHTML = `
+    <div class="border-b border-slate-200 bg-slate-50 px-2 py-2 text-xs text-slate-600">
+      共 ${totalStudents} 人，当前第 ${state.entryPage} / ${totalPages} 页（每页 ${ENTRY_PAGE_SIZE} 人）
+    </div>
     <table class="min-w-full text-left text-xs">
       <thead class="sticky top-0 bg-slate-50">
         <tr class="border-b border-slate-200">
@@ -529,7 +583,40 @@ function renderEntryTable() {
       </thead>
       <tbody>${rows}</tbody>
     </table>
+    <div class="flex items-center justify-between border-t border-slate-200 bg-white px-2 py-2">
+      <button
+        type="button"
+        data-entry-page-prev
+        class="rounded border border-slate-300 px-2 py-1 text-xs text-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+        ${state.entryPage <= 1 ? "disabled" : ""}
+      >
+        上一页
+      </button>
+      <button
+        type="button"
+        data-entry-page-next
+        class="rounded border border-slate-300 px-2 py-1 text-xs text-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+        ${state.entryPage >= totalPages ? "disabled" : ""}
+      >
+        下一页
+      </button>
+    </div>
   `;
+
+  const prevBtn = wrap.querySelector("button[data-entry-page-prev]");
+  const nextBtn = wrap.querySelector("button[data-entry-page-next]");
+  prevBtn?.addEventListener("click", () => {
+    if (state.entryPage > 1) {
+      state.entryPage -= 1;
+      renderEntryTable();
+    }
+  });
+  nextBtn?.addEventListener("click", () => {
+    if (state.entryPage < totalPages) {
+      state.entryPage += 1;
+      renderEntryTable();
+    }
+  });
 }
 
 function saveEntryTable() {
@@ -584,7 +671,7 @@ function saveEntryTable() {
 
   saveData();
   renderAll();
-  setStatus(`已保存 ${changedCount} 名学生的${getPeriodLabel(state.selectedPeriod)}录入数据。`);
+  setStatus(`已保存第 ${state.entryPage} 页 ${changedCount} 名学生的${getPeriodLabel(state.selectedPeriod)}录入数据。`);
 }
 
 function importExcel() {
@@ -596,23 +683,79 @@ function importExcel() {
   }
 
   const reader = new FileReader();
-  reader.onload = (event) => {
+  reader.onload = async (event) => {
     try {
-      const workbook = XLSX.read(event.target.result, { type: "array" });
+      setStatus("正在解析 Excel，请稍候...");
+      const workbook = XLSX.read(event.target.result, {
+        type: "array",
+        dense: true,
+        cellText: false,
+        cellNF: false,
+        cellHTML: false,
+      });
       const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json(firstSheet, { defval: "" });
-      const imported = processImportRows(rows);
+      const imported = await processImportSheetInBatches(firstSheet, (processed, total, importedRows) => {
+        setStatus(`Excel 分批处理中：${processed}/${total} 行，已入库 ${importedRows} 条...`);
+      });
+      initSelectionDefaults();
+      state.entryPage = 1;
       saveData();
       renderAll();
       setStatus(`Excel 导入成功：共处理 ${imported} 条记录。`);
     } catch (error) {
       setStatus(`Excel 导入失败：${error.message}`);
+    } finally {
+      input.value = "";
     }
   };
   reader.readAsArrayBuffer(file);
 }
 
-function processImportRows(rows) {
+async function processImportSheetInBatches(sheet, onProgress) {
+  if (!sheet?.["!ref"]) {
+    return 0;
+  }
+
+  const range = XLSX.utils.decode_range(sheet["!ref"]);
+  if (range.e.r <= range.s.r) {
+    return 0;
+  }
+
+  const headerRows = XLSX.utils.sheet_to_json(sheet, {
+    header: 1,
+    range: { s: { r: range.s.r, c: range.s.c }, e: { r: range.s.r, c: range.e.c } },
+    defval: "",
+    blankrows: false,
+  });
+  const headers = normalizeSheetHeaders(headerRows[0] || []);
+  if (!headers.some(Boolean)) {
+    throw new Error("未识别到有效表头，请检查模板格式。");
+  }
+
+  const totalDataRows = range.e.r - range.s.r;
+  const importCache = createImportLookupCache();
+  let processedRows = 0;
+  let importedTotal = 0;
+
+  for (let rowStart = range.s.r + 1; rowStart <= range.e.r; rowStart += IMPORT_BATCH_SIZE) {
+    const rowEnd = Math.min(rowStart + IMPORT_BATCH_SIZE - 1, range.e.r);
+    const rows = XLSX.utils.sheet_to_json(sheet, {
+      header: headers,
+      range: { s: { r: rowStart, c: range.s.c }, e: { r: rowEnd, c: range.e.c } },
+      defval: "",
+      raw: true,
+      blankrows: false,
+    });
+    importedTotal += processImportRows(rows, importCache);
+    processedRows += rowEnd - rowStart + 1;
+    onProgress?.(processedRows, totalDataRows, importedTotal);
+    await pauseForUI();
+  }
+
+  return importedTotal;
+}
+
+function processImportRows(rows, cache = null) {
   let count = 0;
   rows.forEach((row) => {
     const schoolName = String(readCell(row, ["school", "学校"]) || "").trim();
@@ -627,9 +770,9 @@ function processImportRows(rows) {
       return;
     }
 
-    const school = upsertSchool(schoolName || "未命名学校");
-    const klass = upsertClass(school, className || "未命名班级");
-    const student = upsertStudent(klass, studentId, studentName);
+    const school = upsertSchool(schoolName || "未命名学校", cache?.schoolsByName);
+    const klass = upsertClass(school, className || "未命名班级", cache?.classesBySchoolAndName);
+    const student = upsertStudent(klass, studentId, studentName, cache?.studentsByClassId);
 
     ensurePeriodData(student, period);
     const record = student.periodData[period];
@@ -674,8 +817,46 @@ function processImportRows(rows) {
     count += 1;
   });
 
-  initSelectionDefaults();
   return count;
+}
+
+function createImportLookupCache() {
+  const schoolsByName = new Map();
+  const classesBySchoolAndName = new Map();
+  const studentsByClassId = new Map();
+
+  state.data.schools.forEach((school) => {
+    schoolsByName.set(school.name, school);
+    school.classes.forEach((klass) => {
+      classesBySchoolAndName.set(`${school.id}::${klass.name}`, klass);
+      studentsByClassId.set(
+        klass.id,
+        new Map(klass.students.map((student) => [student.id, student]))
+      );
+    });
+  });
+
+  return {
+    schoolsByName,
+    classesBySchoolAndName,
+    studentsByClassId,
+  };
+}
+
+function normalizeSheetHeaders(rawHeaders) {
+  const seen = new Map();
+  return rawHeaders.map((header, index) => {
+    const base = String(header || "").trim() || `__col_${index}`;
+    const counter = seen.get(base) || 0;
+    seen.set(base, counter + 1);
+    return counter ? `${base}_${counter}` : base;
+  });
+}
+
+function pauseForUI() {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
 }
 
 function downloadTemplate() {
@@ -891,7 +1072,7 @@ function buildSchoolCompareOption() {
 
   const series = selected.map((school, index) => ({
     name: school.name,
-    value: averageVector(flattenStudents(school), state.selectedPeriod, "current"),
+    value: averageVectorBySchool(school, state.selectedPeriod, "current"),
     color: COLORS[index % COLORS.length],
     areaOpacity: 0.08,
   }));
@@ -1098,6 +1279,27 @@ function averageVector(students, periodKey, scoreType) {
   return averageFromVectors(matrix);
 }
 
+function averageVectorBySchool(school, periodKey, scoreType) {
+  const accumulator = Array.from({ length: DIMENSIONS.length }).map(() => 0);
+  let count = 0;
+
+  school.classes.forEach((klass) => {
+    klass.students.forEach((student) => {
+      ensurePeriodData(student, periodKey);
+      const vector = vectorFromScoreMap(student.periodData[periodKey][scoreType]);
+      vector.forEach((value, index) => {
+        accumulator[index] += Number(value || 0);
+      });
+      count += 1;
+    });
+  });
+
+  if (!count) {
+    return Array.from({ length: DIMENSIONS.length }).map(() => 0);
+  }
+  return accumulator.map((sum) => sum / count);
+}
+
 function averageFromVectors(vectors) {
   if (!vectors.length) {
     return Array.from({ length: DIMENSIONS.length }).map(() => 0);
@@ -1129,10 +1331,6 @@ function averageOfDimensions(scoreMap, keys) {
 
 function excludeValueAdded(vector) {
   return vector.filter((_, index) => DIMENSIONS[index].key !== VALUE_ADDED_KEY);
-}
-
-function flattenStudents(school) {
-  return school.classes.flatMap((klass) => klass.students);
 }
 
 function ensureSelectedClassAndStudent() {
@@ -1199,7 +1397,11 @@ function getAllClasses() {
   return result;
 }
 
-function upsertSchool(name) {
+function upsertSchool(name, schoolMap = null) {
+  if (schoolMap?.has(name)) {
+    return schoolMap.get(name);
+  }
+
   let school = state.data.schools.find((item) => item.name === name);
   if (!school) {
     school = {
@@ -1209,10 +1411,16 @@ function upsertSchool(name) {
     };
     state.data.schools.push(school);
   }
+  schoolMap?.set(name, school);
   return school;
 }
 
-function upsertClass(school, className) {
+function upsertClass(school, className, classMap = null) {
+  const cacheKey = `${school.id}::${className}`;
+  if (classMap?.has(cacheKey)) {
+    return classMap.get(cacheKey);
+  }
+
   let klass = school.classes.find((item) => item.name === className);
   if (!klass) {
     klass = {
@@ -1222,10 +1430,25 @@ function upsertClass(school, className) {
     };
     school.classes.push(klass);
   }
+  classMap?.set(cacheKey, klass);
   return klass;
 }
 
-function upsertStudent(klass, studentId, studentName) {
+function upsertStudent(klass, studentId, studentName, studentsByClassId = null) {
+  let classStudentMap = null;
+  if (studentsByClassId) {
+    classStudentMap = studentsByClassId.get(klass.id);
+    if (!classStudentMap) {
+      classStudentMap = new Map(klass.students.map((student) => [student.id, student]));
+      studentsByClassId.set(klass.id, classStudentMap);
+    }
+    if (classStudentMap.has(studentId)) {
+      const cachedStudent = classStudentMap.get(studentId);
+      cachedStudent.name = studentName;
+      return cachedStudent;
+    }
+  }
+
   let student = klass.students.find((item) => item.id === studentId);
   if (!student) {
     student = {
@@ -1234,10 +1457,11 @@ function upsertStudent(klass, studentId, studentName) {
       periodData: {},
     };
     klass.students.push(student);
+    classStudentMap?.set(studentId, student);
   } else {
     student.name = studentName;
+    classStudentMap?.set(studentId, student);
   }
-  ensureAllPeriods(student);
   return student;
 }
 
