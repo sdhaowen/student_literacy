@@ -61,6 +61,8 @@ const EDITABLE_DIMENSIONS = DIMENSIONS.filter((item) => item.key !== VALUE_ADDED
 const COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#14b8a6", "#8b5cf6"];
 const IMPORT_BATCH_SIZE = 500;
 const ENTRY_PAGE_SIZE = 200;
+const LARGE_IMPORT_FILE_BYTES = 15 * 1024 * 1024;
+const LARGE_IMPORT_ROW_THRESHOLD = 20000;
 
 const state = {
   data: null,
@@ -72,6 +74,7 @@ const state = {
   classCompareIds: [],
   schoolCompareIds: [],
   entryPage: 1,
+  entryJumpStudentId: "",
 };
 
 let chartInstance;
@@ -103,6 +106,7 @@ function bindStaticControls() {
   document.getElementById("schoolSelect").addEventListener("change", (event) => {
     state.selectedSchoolId = event.target.value;
     state.entryPage = 1;
+    state.entryJumpStudentId = "";
     ensureSelectedClassAndStudent();
     renderAll();
   });
@@ -110,6 +114,7 @@ function bindStaticControls() {
   document.getElementById("classSelect").addEventListener("change", (event) => {
     state.selectedClassId = event.target.value;
     state.entryPage = 1;
+    state.entryJumpStudentId = "";
     ensureSelectedStudent();
     renderAll();
   });
@@ -572,8 +577,25 @@ function renderEntryTable() {
     .join("");
 
   wrap.innerHTML = `
-    <div class="border-b border-slate-200 bg-slate-50 px-2 py-2 text-xs text-slate-600">
-      共 ${totalStudents} 人，当前第 ${state.entryPage} / ${totalPages} 页（每页 ${ENTRY_PAGE_SIZE} 人）
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-2 py-2 text-xs text-slate-600">
+      <span>共 ${totalStudents} 人，当前第 ${state.entryPage} / ${totalPages} 页（每页 ${ENTRY_PAGE_SIZE} 人）</span>
+      <div class="flex items-center gap-2">
+        <label for="entryJumpInput" class="whitespace-nowrap text-xs text-slate-600">跳页到学号</label>
+        <input
+          id="entryJumpInput"
+          data-entry-jump-input
+          type="text"
+          placeholder="例如 S1101"
+          class="w-28 rounded border border-slate-300 px-2 py-1 text-xs outline-none ring-indigo-200 focus:ring-2"
+        />
+        <button
+          type="button"
+          data-entry-jump-btn
+          class="rounded border border-indigo-300 bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+        >
+          定位
+        </button>
+      </div>
     </div>
     <table class="min-w-full text-left text-xs">
       <thead class="sticky top-0 bg-slate-50">
@@ -605,6 +627,24 @@ function renderEntryTable() {
 
   const prevBtn = wrap.querySelector("button[data-entry-page-prev]");
   const nextBtn = wrap.querySelector("button[data-entry-page-next]");
+  const jumpInput = wrap.querySelector("input[data-entry-jump-input]");
+  const jumpBtn = wrap.querySelector("button[data-entry-jump-btn]");
+  if (jumpInput) {
+    jumpInput.value = state.entryJumpStudentId || "";
+    jumpInput.addEventListener("input", (event) => {
+      state.entryJumpStudentId = event.target.value;
+    });
+    jumpInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        jumpToStudentEntryPage(event.target.value);
+      }
+    });
+  }
+  jumpBtn?.addEventListener("click", () => {
+    jumpToStudentEntryPage(jumpInput?.value || "");
+  });
+
   prevBtn?.addEventListener("click", () => {
     if (state.entryPage > 1) {
       state.entryPage -= 1;
@@ -684,6 +724,7 @@ function importExcel() {
 
   const reader = new FileReader();
   reader.onload = async (event) => {
+    let largeImportHint = "";
     try {
       setStatus("正在解析 Excel，请稍候...");
       const workbook = XLSX.read(event.target.result, {
@@ -694,6 +735,13 @@ function importExcel() {
         cellHTML: false,
       });
       const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+      const estimatedRows = estimateSheetDataRowCount(firstSheet);
+      largeImportHint = buildLargeImportHint(file.size, estimatedRows);
+      if (largeImportHint) {
+        setStatus(`${largeImportHint}，当前将继续分批导入。`);
+        await pauseForUI();
+      }
+
       const imported = await processImportSheetInBatches(firstSheet, (processed, total, importedRows) => {
         setStatus(`Excel 分批处理中：${processed}/${total} 行，已入库 ${importedRows} 条...`);
       });
@@ -701,7 +749,8 @@ function importExcel() {
       state.entryPage = 1;
       saveData();
       renderAll();
-      setStatus(`Excel 导入成功：共处理 ${imported} 条记录。`);
+      const suffix = largeImportHint ? "（本次文件较大，后续建议按学校/班级拆分上传）" : "";
+      setStatus(`Excel 导入成功：共处理 ${imported} 条记录。${suffix}`);
     } catch (error) {
       setStatus(`Excel 导入失败：${error.message}`);
     } finally {
@@ -853,10 +902,95 @@ function normalizeSheetHeaders(rawHeaders) {
   });
 }
 
+function estimateSheetDataRowCount(sheet) {
+  if (!sheet?.["!ref"]) {
+    return 0;
+  }
+  const range = XLSX.utils.decode_range(sheet["!ref"]);
+  return Math.max(0, range.e.r - range.s.r);
+}
+
+function buildLargeImportHint(fileSize, rowCount) {
+  const fragments = [];
+  if (Number(fileSize) >= LARGE_IMPORT_FILE_BYTES) {
+    fragments.push(`文件体积约 ${formatFileSize(fileSize)}`);
+  }
+  if (Number(rowCount) >= LARGE_IMPORT_ROW_THRESHOLD) {
+    fragments.push(`数据量约 ${Number(rowCount).toLocaleString("zh-CN")} 行`);
+  }
+  if (!fragments.length) {
+    return "";
+  }
+  return `检测到超大导入文件（${fragments.join("，")}），建议拆分上传`;
+}
+
+function formatFileSize(bytes) {
+  const size = Number(bytes) || 0;
+  if (size < 1024) {
+    return `${size} B`;
+  }
+  if (size < 1024 * 1024) {
+    return `${(size / 1024).toFixed(1)} KB`;
+  }
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function pauseForUI() {
   return new Promise((resolve) => {
     setTimeout(resolve, 0);
   });
+}
+
+function jumpToStudentEntryPage(studentIdInput) {
+  const selectedClass = getClassById(state.selectedClassId);
+  if (!selectedClass) {
+    setStatus("请先选择班级后再定位学号。");
+    return;
+  }
+
+  const keyword = String(studentIdInput || "").trim();
+  state.entryJumpStudentId = keyword;
+  if (!keyword) {
+    setStatus("请输入需要定位的学号。");
+    return;
+  }
+
+  const normalizedKeyword = keyword.toLowerCase();
+  const targetIndex = selectedClass.students.findIndex(
+    (student) => String(student.id || "").trim().toLowerCase() === normalizedKeyword
+  );
+  if (targetIndex < 0) {
+    setStatus(`未找到学号 ${keyword}，请检查后重试。`);
+    return;
+  }
+
+  const page = Math.floor(targetIndex / ENTRY_PAGE_SIZE) + 1;
+  state.entryPage = page;
+  renderEntryTable();
+  highlightEntryStudentRow(keyword);
+  setStatus(`已定位学号 ${keyword}：第 ${page} 页，第 ${targetIndex + 1} 位学生。`);
+}
+
+function highlightEntryStudentRow(studentId) {
+  const normalizedId = String(studentId || "").trim().toLowerCase();
+  if (!normalizedId) {
+    return;
+  }
+
+  const row = Array.from(document.querySelectorAll("#entryTableWrap tbody tr[data-student-id]")).find(
+    (item) => String(item.dataset.studentId || "").trim().toLowerCase() === normalizedId
+  );
+  if (!row) {
+    return;
+  }
+
+  row.classList.add("bg-amber-50");
+  row.scrollIntoView({ block: "center", behavior: "smooth" });
+  const firstInput = row.querySelector("input[data-field]");
+  firstInput?.focus();
+  setTimeout(() => {
+    row.classList.remove("bg-amber-50");
+  }, 1800);
 }
 
 function downloadTemplate() {
